@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pathspec.patterns.gitwildmatch import GitWildMatchPattern
+from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -52,7 +52,7 @@ class IgnoreRule:
     base_dir: Path
     line_no: int
     raw_line: str
-    pattern: GitWildMatchPattern
+    pattern: GitIgnoreSpecPattern
     source: RuleSource
 
 
@@ -223,7 +223,7 @@ class GitIgnoreEngine:
             return rules
 
         for idx, raw_line in enumerate(lines, start=1):
-            pattern = GitWildMatchPattern(raw_line)
+            pattern = GitIgnoreSpecPattern(raw_line)
             if pattern.include is None:
                 continue
             rules.append(
@@ -710,7 +710,7 @@ class GitIgnoreTree(Tree[Path]):
         if node.allow_expand and node.is_expanded:
             node.collapse()
         elif node.parent is not None:
-            self.move_cursor(node.parent)
+            self.select_node(node.parent)
 
     def action_expand_or_child(self) -> None:
         node = self.cursor_node
@@ -720,7 +720,7 @@ class GitIgnoreTree(Tree[Path]):
             if not node.is_expanded:
                 node.expand()
             elif node.children:
-                self.move_cursor(node.children[0])
+                self.select_node(node.children[0])
 
     def action_toggle_node(self) -> None:
         node = self.cursor_node
@@ -1329,7 +1329,15 @@ class GitIgnoreTUI(App[None]):
         if self.editor_dirty:
             self.notify("Save (Ctrl+S) before switching ignore files.", severity="warning")
             return
-        files = self.engine.all_ignore_files()
+        files: list[tuple[Path, str, bool]] = list(self.engine.all_ignore_files())
+
+        # Append the currently selected tree file if it's a regular file not already listed
+        selected = self._current_path
+        if selected is not None and selected.is_file():
+            existing_paths = {p for p, _, _ in files}
+            if selected not in existing_paths:
+                files.append((selected, f"Selected: {self.engine.fmt_path(selected)}", False))
+
         if not files:
             return
         paths = [p for p, _, _ in files]
