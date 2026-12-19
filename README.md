@@ -16,14 +16,17 @@ An interactive terminal workbench for inspecting, toggling, and editing `.gitign
 
 ## Requirements
 
+Python 3.10+ and [uv](https://docs.astral.sh/uv/):
+
 ```
-pip install textual pathspec rich
+uv sync
+uv run pytest
 ```
 
 ## Usage
 
 ```
-python gitignore_tui.py [path]
+uv run gitignore-tui [path]
 ```
 
 `path` defaults to the current directory.

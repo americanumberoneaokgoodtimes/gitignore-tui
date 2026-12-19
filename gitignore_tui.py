@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -46,6 +47,37 @@ FILTER_LABELS: dict[FilterMode, str] = {
 MAX_FILTER_SCAN = 5000
 
 
+def read_raw(path: Path) -> str:
+    """Read text so that writing it back reproduces the original bytes."""
+    return path.read_bytes().decode("utf-8", errors="surrogateescape")
+
+
+def write_raw(path: Path, text: str) -> None:
+    path.write_bytes(text.encode("utf-8", errors="surrogateescape"))
+
+
+def is_utf8_text(path: Path) -> bool:
+    data = path.read_bytes()
+    if b"\x00" in data:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def escape_pattern(text: str) -> str:
+    """Escape a literal path for use inside an ignore pattern."""
+    escaped = re.sub(r"([\\*?\[])", r"\\\1", text)
+    if escaped.endswith(" "):
+        stripped = escaped.rstrip(" ")
+        escaped = stripped + "\\ " * (len(escaped) - len(stripped))
+    if escaped.startswith(("#", "!")):
+        escaped = "\\" + escaped
+    return escaped
+
+
 @dataclass(frozen=True)
 class IgnoreRule:
     gitignore_path: Path
@@ -84,11 +116,7 @@ class GitIgnoreEngine:
         self.repo_root = self._detect_repo_root(self.display_root)
         self.is_git_repo = (self.repo_root / ".git").exists()
         self.global_ignore_path: Path | None = self._detect_global_ignore()
-        self.info_exclude_path: Path | None = (
-            self.repo_root / ".git" / "info" / "exclude"
-            if (self.repo_root / ".git" / "info").is_dir()
-            else None
-        )
+        self.info_exclude_path: Path | None = self._detect_info_exclude()
 
         self.global_rules: list[IgnoreRule] = []
         self.info_exclude_rules: list[IgnoreRule] = []
@@ -124,26 +152,31 @@ class GitIgnoreEngine:
                 return candidate
         return start
 
+    def _detect_info_exclude(self) -> Path | None:
+        # In linked worktrees and submodules `.git` is a file, so ask git.
+        if not self.is_git_repo:
+            return None
+        proc = self._run_git(["rev-parse", "--git-path", "info/exclude"], self.repo_root)
+        if proc and proc.returncode == 0:
+            raw = proc.stdout.decode("utf-8", errors="surrogateescape").rstrip("\r\n")
+            path = self.repo_root / raw
+        else:
+            path = self.repo_root / ".git" / "info" / "exclude"
+        return path if path.parent.is_dir() else None
+
     def _detect_global_ignore(self) -> Path | None:
         proc = self._run_git(["config", "--get", "core.excludesFile"], self.repo_root)
         if proc and proc.returncode == 0:
-            raw = proc.stdout.decode("utf-8", errors="replace").strip()
-            if raw:
-                path = Path(raw).expanduser()
-                if not path.is_absolute():
-                    path = (self.repo_root / path).resolve()
-                if path.is_file():
-                    return path
-
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        candidates = [
-            Path(xdg) / "git" / "ignore" if xdg else Path.home() / ".config" / "git" / "ignore",
-            Path.home() / ".gitignore_global",
-        ]
-        for path in candidates:
-            if path.is_file():
-                return path
-        return None
+            # A configured value replaces git's default, even if the file is missing.
+            raw = proc.stdout.decode("utf-8", errors="surrogateescape").rstrip("\r\n")
+            if not raw:
+                return None
+            path = self.repo_root / Path(raw).expanduser()
+        else:
+            xdg = os.environ.get("XDG_CONFIG_HOME")
+            base = Path(xdg) if xdg else Path.home() / ".config"
+            path = base / "git" / "ignore"
+        return path if path.is_file() else None
 
     def reload(self) -> None:
         """Reload global excludes, .git/info/exclude, hierarchical .gitignore files, and Git index."""
@@ -218,12 +251,18 @@ class GitIgnoreEngine:
     ) -> list[IgnoreRule]:
         rules: list[IgnoreRule] = []
         try:
-            lines = gitignore_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            # Split on "\n" only, as git does; utf-8-sig drops a BOM.
+            lines = gitignore_path.read_bytes().decode("utf-8-sig", errors="surrogateescape").split("\n")
         except OSError:
             return rules
 
         for idx, raw_line in enumerate(lines, start=1):
-            pattern = GitIgnoreSpecPattern(raw_line)
+            raw_line = raw_line.removesuffix("\r")
+            try:
+                # "a/**/" means the directories under a; pathspec needs it spelled out.
+                pattern = GitIgnoreSpecPattern(raw_line + "*/" if raw_line.endswith("/**/") and not re.fullmatch(r"!?/?(\*\*/)+", raw_line) else raw_line)
+            except ValueError:
+                continue  # git silently skips malformed patterns
             if pattern.include is None:
                 continue
             rules.append(
@@ -314,10 +353,22 @@ class GitIgnoreEngine:
 
     @staticmethod
     def _rule_matches(rule: IgnoreRule, rel_posix: str, is_dir: bool) -> bool:
-        if rule.pattern.match_file(rel_posix):
+        # Only the path itself may match; ignored ancestors are handled by evaluate().
+        # pathspec also matches descendants, so require the match to reach the end.
+        body = rule.raw_line.strip().removeprefix("!")
+        if re.fullmatch(r"/?(\*\*/)+", body):
+            return is_dir  # "**/" means any directory, at any depth
+        if re.fullmatch(r"(/?\*\*/)*\*\*?", body):
             return True
-        if is_dir and rule.pattern.match_file(rel_posix + "/"):
-            return True
+        if body.endswith("/**"):
+            return rule.pattern.match_file(rel_posix) is not None
+        if "/" not in body.rstrip("/"):
+            rel_posix = rel_posix.rsplit("/", 1)[-1]
+        candidates = (rel_posix, rel_posix + "/") if is_dir else (rel_posix,)
+        for candidate in candidates:
+            found = rule.pattern.match_file(candidate)
+            if found and found.match.end() == len(candidate):
+                return True
         return False
 
     def all_ignore_files(self) -> list[tuple[Path, str, bool]]:
@@ -359,7 +410,7 @@ class GitIgnoreEngine:
 
     def _snapshot(self, path: Path, description: str) -> None:
         existed = path.exists()
-        content = path.read_text(encoding="utf-8", errors="replace") if existed else ""
+        content = read_raw(path) if existed else ""
         self.undo_stack.append(UndoEntry(path, existed, content, description))
         if len(self.undo_stack) > 50:
             self.undo_stack.pop(0)
@@ -369,7 +420,7 @@ class GitIgnoreEngine:
             return False, "Nothing to undo.", None
         entry = self.undo_stack.pop()
         if entry.existed:
-            entry.path.write_text(entry.previous_content, encoding="utf-8", newline="\n")
+            write_raw(entry.path, entry.previous_content)
         elif entry.path.exists():
             entry.path.unlink()
         self.reload()
@@ -385,25 +436,26 @@ class GitIgnoreEngine:
         elif line.startswith("!"):
             return False
 
-        candidates = {f"/{rel_posix}", rel_posix}
-        if is_dir:
-            candidates.update({f"/{rel_posix}/", f"{rel_posix}/"})
+        candidates: set[str] = set()
+        for name in (rel_posix, escape_pattern(rel_posix)):
+            candidates.update({f"/{name}", name})
+            if is_dir:
+                candidates.update({f"/{name}/", f"{name}/"})
         return line in candidates
 
     @staticmethod
     def _remove_line(path: Path, line_no: int) -> None:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        lines = read_raw(path).split("\n")
         if 1 <= line_no <= len(lines):
             del lines[line_no - 1]
-            path.write_text("".join(lines), encoding="utf-8", newline="\n")
+            write_raw(path, "\n".join(lines))
 
     @staticmethod
     def _append_line(path: Path, entry: str) -> None:
-        existing = ""
-        if path.exists():
-            existing = path.read_text(encoding="utf-8", errors="replace")
-        prefix = "\n" if existing and not existing.endswith("\n") else ""
-        path.write_text(f"{existing}{prefix}{entry}\n", encoding="utf-8", newline="\n")
+        existing = read_raw(path) if path.exists() else ""
+        eol = "\r\n" if "\r\n" in existing else "\n"
+        prefix = eol if existing and not existing.endswith("\n") else ""
+        write_raw(path, f"{existing}{prefix}{entry}{eol}")
 
     def add_pattern(self, target_gitignore: Path, pattern: str) -> tuple[bool, str]:
         cleaned = pattern.strip()
@@ -421,74 +473,43 @@ class GitIgnoreEngine:
             return False, "Cannot ignore the root directory itself.", None
 
         status = self.evaluate(target, is_dir=is_dir)
+        if status.ignored_ancestor is not None:
+            anc = self.fmt_path(status.ignored_ancestor) + "/"
+            return False, f"Parent '{anc}' is ignored — un-ignore the parent directory first.", None
+
+        want_ignored = not status.ignored
         suffix = "/" if is_dir else ""
-        root_gi = self.display_root / ".gitignore"
-
-        if status.ignored:
-            if status.ignored_ancestor is not None:
-                anc = self.fmt_path(status.ignored_ancestor) + "/"
-                return (
-                    False,
-                    f"Parent '{anc}' is ignored — un-ignore the parent directory first.",
-                    None,
-                )
-
-            rule = status.matched_rule
-            assert rule is not None
-
-            # Never mutate global excludes; override locally in display_root/.gitignore
-            if rule.source in ("global", "info_exclude"):
-                rel = target.relative_to(self.display_root).as_posix()
-                neg_entry = f"!/{rel}{suffix}"
-                desc = f"Override {rule.source} with '{neg_entry}'"
-                self._snapshot(root_gi, desc)
-                self._append_line(root_gi, neg_entry)
-                self.reload()
-                return True, f"Added '{neg_entry}' to {self.fmt_path(root_gi)}", root_gi
-
-            gi_path = rule.gitignore_path
-            rel_from_gi = target.relative_to(rule.base_dir).as_posix()
-
-            if self._is_exact_rule(rule.raw_line, rel_from_gi, is_dir, negated=False):
-                desc = f"Remove '{rule.raw_line.strip()}' from {self.fmt_path(gi_path)}"
-                self._snapshot(gi_path, desc)
-                self._remove_line(gi_path, rule.line_no)
-                self.reload()
-                if not self.evaluate(target, is_dir=is_dir).ignored:
-                    return True, f"Removed '{rule.raw_line.strip()}' from {self.fmt_path(gi_path)}", gi_path
-                # Still ignored by an earlier wildcard -> append negation in same file
-                neg_entry = f"!/{rel_from_gi}{suffix}"
-                self._append_line(gi_path, neg_entry)
-                self.reload()
-                return True, f"Added '{neg_entry}' to {self.fmt_path(gi_path)}", gi_path
-
-            neg_entry = f"!/{rel_from_gi}{suffix}"
-            desc = f"Add '{neg_entry}' to {self.fmt_path(gi_path)}"
-            self._snapshot(gi_path, desc)
-            self._append_line(gi_path, neg_entry)
-            self.reload()
-            return True, f"Added '{neg_entry}' to {self.fmt_path(gi_path)}", gi_path
-
-        # Currently INCLUDED -> make IGNORED
         rule = status.matched_rule
-        if rule is not None and rule.source == "gitignore":
-            gi_path = rule.gitignore_path
-            rel_from_gi = target.relative_to(rule.base_dir).as_posix()
-            if self._is_exact_rule(rule.raw_line, rel_from_gi, is_dir, negated=True):
-                desc = f"Remove '{rule.raw_line.strip()}' from {self.fmt_path(gi_path)}"
-                self._snapshot(gi_path, desc)
-                self._remove_line(gi_path, rule.line_no)
-                self.reload()
-                if self.evaluate(target, is_dir=is_dir).ignored:
-                    return True, f"Removed '{rule.raw_line.strip()}' from {self.fmt_path(gi_path)}", gi_path
 
-        rel_from_root = target.relative_to(self.display_root).as_posix()
-        entry = f"/{rel_from_root}{suffix}"
-        desc = f"Add '{entry}' to {self.fmt_path(root_gi)}"
-        self._snapshot(root_gi, desc)
-        self._append_line(root_gi, entry)
+        # Edit the .gitignore that currently decides the outcome: a rule added to a
+        # shallower file would be overridden. Global and info/exclude are never touched.
+        if rule is not None and rule.source == "gitignore":
+            gi_path, base_dir = rule.gitignore_path, rule.base_dir
+        else:
+            gi_path, base_dir = self.display_root / ".gitignore", self.display_root
+        rel = target.relative_to(base_dir).as_posix()
+        where = self.fmt_path(gi_path)
+
+        self._snapshot(gi_path, f"Toggle '{rel}{suffix}' in {where}")
+
+        # First try dropping an exact rule for this path that causes the current state.
+        if (
+            rule is not None
+            and rule.source == "gitignore"
+            and self._is_exact_rule(rule.raw_line, rel, is_dir, negated=not want_ignored)
+        ):
+            self._remove_line(gi_path, rule.line_no)
+            self.reload()
+            if self.evaluate(target, is_dir=is_dir).ignored == want_ignored:
+                return True, f"Removed '{rule.raw_line.strip()}' from {where}", gi_path
+
+        entry = f"{'' if want_ignored else '!'}/{escape_pattern(rel)}{suffix}"
+        self._append_line(gi_path, entry)
         self.reload()
-        return True, f"Added '{entry}' to {self.fmt_path(root_gi)}", root_gi
+        if self.evaluate(target, is_dir=is_dir).ignored != want_ignored:
+            self.undo()
+            return False, f"Could not change the status of '{rel}' by editing {where}.", None
+        return True, f"Added '{entry}' to {where}", gi_path
 
     def untrack_path(self, target: Path, is_dir: bool) -> tuple[bool, str]:
         """Run `git rm --cached` on a tracked path so .gitignore takes effect."""
@@ -499,7 +520,8 @@ class GitIgnoreEngine:
         except ValueError:
             return False, "Path is outside the Git repository."
 
-        cmd = ["rm", "-r", "--cached", "--", rel] if is_dir else ["rm", "--cached", "--", rel]
+        recursive = ["-r"] if is_dir else []
+        cmd = ["--literal-pathspecs", "rm", *recursive, "--cached", "--", rel]
         proc = self._run_git(cmd, self.repo_root)
         if not proc:
             return False, "Failed to invoke git."
@@ -551,8 +573,8 @@ class ConfirmModal(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="confirm-box"):
-            yield Label(self._title, id="confirm-title")
-            yield Static(self._body, id="confirm-body")
+            yield Label(self._title, id="confirm-title", markup=False)
+            yield Static(self._body, id="confirm-body", markup=False)
             with Horizontal(id="confirm-buttons"):
                 yield Button("Cancel", id="cancel")
                 yield Button(self._confirm_label, variant="warning", id="ok")
@@ -613,17 +635,23 @@ class PatternModal(ModalScreen[tuple[str, Path] | None]):
 
         root_gi = engine.display_root / ".gitignore"
         nearest_gi = (target if is_dir else target.parent) / ".gitignore"
-        self.gi_choices: list[tuple[str, Path]] = [(f"Root: {engine.fmt_path(root_gi)}", root_gi)]
+        self.gi_choices: list[tuple[Text, Path]] = [(Text(f"Root: {engine.fmt_path(root_gi)}"), root_gi)]
         if nearest_gi != root_gi:
-            self.gi_choices.append((f"Local: {engine.fmt_path(nearest_gi)}", nearest_gi))
+            self.gi_choices.append((Text(f"Local: {engine.fmt_path(nearest_gi)}"), nearest_gi))
         if engine.info_exclude_path is not None:
-            self.gi_choices.append(("Private: .git/info/exclude", engine.info_exclude_path))
+            self.gi_choices.append((Text("Private: .git/info/exclude"), engine.info_exclude_path))
 
-        self.presets = self._build_presets()
+        self.presets = self._build_presets(root_gi)
 
-    def _build_presets(self) -> list[tuple[str, str]]:
-        rel = self.target.relative_to(self.engine.display_root).as_posix()
-        name = self.target.name
+    def _base_dir(self, gi_path: Path) -> Path:
+        """Directory that patterns in the given ignore file are relative to."""
+        if gi_path == self.engine.info_exclude_path:
+            return self.engine.repo_root
+        return gi_path.parent
+
+    def _build_presets(self, gi_path: Path) -> list[tuple[str, str]]:
+        rel = escape_pattern(self.target.relative_to(self._base_dir(gi_path)).as_posix())
+        name = escape_pattern(self.target.name)
         suffix = "/" if self.is_dir else ""
         presets: list[tuple[str, str]] = []
 
@@ -632,21 +660,31 @@ class PatternModal(ModalScreen[tuple[str, Path] | None]):
         presets.append((f"/{rel}{suffix}", f"Ignore exact path (/{rel}{suffix})"))
         presets.append((f"{name}{suffix}", f"Ignore '{name}{suffix}' anywhere in tree"))
         if not self.is_dir and self.target.suffix:
-            ext = f"*{self.target.suffix}"
+            ext = f"*{escape_pattern(self.target.suffix)}"
             presets.append((ext, f"Ignore all '{self.target.suffix}' files ({ext})"))
             if self.status.ignored:
                 presets.append((f"!{ext}", f"Un-ignore all '{self.target.suffix}' files (!{ext})"))
         return presets
 
+    def _preset_options(self) -> list[Option]:
+        return [Option(Text(desc), id=pat) for pat, desc in self.presets]
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        presets = self._build_presets(self._selected_gi())
+        if presets == self.presets:
+            return
+        self.presets = presets
+        options = self.query_one("#pattern-options", OptionList)
+        options.clear_options()
+        options.add_options(self._preset_options())
+        self.query_one("#custom-pattern", Input).value = presets[0][0]
+
     def compose(self) -> ComposeResult:
         rel = self.engine.fmt_path(self.target) + ("/" if self.is_dir else "")
         with Vertical(id="pattern-box"):
-            yield Label(f"Add .gitignore Rule for: {rel}", id="pattern-title")
+            yield Label(f"Add .gitignore Rule for: {rel}", id="pattern-title", markup=False)
             yield Label("Preset patterns (Enter to apply, or edit below):")
-            yield OptionList(
-                *[Option(desc, id=pat) for pat, desc in self.presets],
-                id="pattern-options",
-            )
+            yield OptionList(*self._preset_options(), id="pattern-options")
             yield Label("Custom pattern:")
             yield Input(value=self.presets[0][0], placeholder="e.g. *.log or /build/", id="custom-pattern")
             yield Label("Target ignore file:")
@@ -819,7 +857,7 @@ class GitIgnoreTUI(App[None]):
         self.active_ignore_path: Path = self.root / ".gitignore"
         self.editor_read_only = False
         self.editor_dirty = False
-        self._loading_editor = False
+        self._loaded_text = ""
         self._current_path: Path | None = self.root
 
     def compose(self) -> ComposeResult:
@@ -848,6 +886,20 @@ class GitIgnoreTUI(App[None]):
         tree.focus()
         self._load_editor_file(self.active_ignore_path)
         self._update_inspector(self.root)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Keep app key bindings from firing while a dialog is open."""
+        own = {binding.action for binding in self.BINDINGS if isinstance(binding, Binding)}
+        if action in own and isinstance(self.screen, ModalScreen):
+            return False
+        return True
+
+    async def action_quit(self) -> None:
+        # Ctrl+Q must not silently discard unsaved edits.
+        if self.editor_dirty and not isinstance(self.screen, ModalScreen):
+            self._confirm_quit()
+        else:
+            self.exit()
 
     def _in_text_input(self) -> bool:
         return isinstance(self.focused, (TextArea, Input))
@@ -890,7 +942,7 @@ class GitIgnoreTUI(App[None]):
                         continue
                     is_dir = entry.is_dir(follow_symlinks=False)
                     entries.append((Path(entry.path), is_dir))
-        except PermissionError:
+        except OSError:
             pass
 
         entries.sort(key=lambda item: (not item[1], item[0].name.lower()))
@@ -1053,37 +1105,39 @@ class GitIgnoreTUI(App[None]):
         if self.editor_dirty:
             flags.append("modified*")
         suffix = f"  [{', '.join(flags)}]" if flags else ""
-        header.update(f"File: {label}{suffix}")
+        header.update(Text(f"File: {label}{suffix}"))
 
     def _load_editor_file(self, path: Path, jump_line: int | None = None) -> None:
         self.active_ignore_path = path
         self.editor_read_only = path == self.engine.global_ignore_path
-        content = (
-            path.read_text(encoding="utf-8", errors="replace")
-            if path.is_file()
-            else ""
-        )
-        editor = self.query_one("#editor", TextArea)
-        self._loading_editor = True
+        content = ""
         try:
-            editor.read_only = self.editor_read_only
-            editor.load_text(content)
-            self.editor_dirty = False
-            if jump_line is not None and jump_line >= 1:
-                try:
-                    editor.move_cursor((jump_line - 1, 0))
-                    editor.scroll_cursor_visible()
-                except Exception:
-                    pass
-        finally:
-            self._loading_editor = False
+            if path.is_file():
+                if not is_utf8_text(path):
+                    # Saving a lossy decode would corrupt the file.
+                    self.editor_read_only = True
+                content = path.read_bytes().decode("utf-8", errors="replace")
+        except OSError as error:
+            self.editor_read_only = True
+            self.notify(f"Cannot read file: {error}", severity="error", markup=False)
+        editor = self.query_one("#editor", TextArea)
+        editor.read_only = self.editor_read_only
+        editor.load_text(content)
+        self._loaded_text = editor.text
+        self.editor_dirty = False
+        if jump_line is not None and jump_line >= 1:
+            try:
+                editor.move_cursor((jump_line - 1, 0))
+                editor.scroll_cursor_visible()
+            except Exception:
+                pass
         self._update_editor_header()
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
-        if self._loading_editor:
-            return
-        if not self.editor_dirty:
-            self.editor_dirty = True
+        # Changed is also delivered (late) after load_text, so compare the content.
+        dirty = event.text_area.text != self._loaded_text
+        if dirty != self.editor_dirty:
+            self.editor_dirty = dirty
             self._update_editor_header()
 
     # --- Inspector ---
@@ -1095,7 +1149,7 @@ class GitIgnoreTUI(App[None]):
             inspector.update("")
             return
 
-        is_dir = path.is_dir()
+        is_dir = path.is_dir() and not path.is_symlink()
         status = self.engine.evaluate(path, is_dir=is_dir)
         rel = "." if path == self.root else self.engine.fmt_path(path)
         if is_dir and rel != ".":
@@ -1178,7 +1232,11 @@ class GitIgnoreTUI(App[None]):
             self.notify("Save (Ctrl+S) or discard editor changes before toggling.", severity="warning")
             return
 
-        changed, message, modified_path = self.engine.toggle(node.data, is_dir=node.allow_expand)
+        try:
+            changed, message, modified_path = self.engine.toggle(node.data, is_dir=node.allow_expand)
+        except OSError as error:
+            self.notify(f"Could not update ignore file: {error}", severity="error", markup=False)
+            return
         if changed:
             self._ensure_root_gitignore_visible()
             tree = self.query_one("#tree", GitIgnoreTree)
@@ -1189,9 +1247,9 @@ class GitIgnoreTUI(App[None]):
             if modified_path is not None:
                 self._load_editor_file(modified_path)
             self._update_inspector(node.data)
-            self.notify(message, severity="information")
+            self.notify(message, severity="information", markup=False)
         else:
-            self.notify(message, severity="warning")
+            self.notify(message, severity="warning", markup=False)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search-bar":
@@ -1217,7 +1275,10 @@ class GitIgnoreTUI(App[None]):
             if result is None:
                 return
             pattern, target_gi = result
-            ok, msg = self.engine.add_pattern(target_gi, pattern)
+            try:
+                ok, msg = self.engine.add_pattern(target_gi, pattern)
+            except OSError as error:
+                ok, msg = False, f"Could not update ignore file: {error}"
             if ok:
                 self._ensure_root_gitignore_visible()
                 if self.filter_mode == "all" and not self.search_query:
@@ -1226,9 +1287,9 @@ class GitIgnoreTUI(App[None]):
                     self._rebuild_tree(preserve_expanded=False)
                 self._load_editor_file(target_gi)
                 self._update_inspector(node.data)
-                self.notify(msg, severity="information")
+                self.notify(msg, severity="information", markup=False)
             else:
-                self.notify(msg, severity="warning")
+                self.notify(msg, severity="warning", markup=False)
 
         self.push_screen(PatternModal(self.engine, node.data, node.allow_expand), handle_result)
 
@@ -1238,15 +1299,18 @@ class GitIgnoreTUI(App[None]):
         if self.editor_dirty:
             self.notify("Save or reload editor before undoing tree toggles.", severity="warning")
             return
-        ok, msg, restored_path = self.engine.undo()
+        try:
+            ok, msg, restored_path = self.engine.undo()
+        except OSError as error:
+            ok, msg, restored_path = False, f"Undo failed: {error}", None
         if ok:
             self._rebuild_tree(preserve_expanded=True)
             if restored_path is not None:
                 self._load_editor_file(restored_path)
             self._update_inspector(self._current_path)
-            self.notify(msg, severity="information")
+            self.notify(msg, severity="information", markup=False)
         else:
-            self.notify(msg, severity="warning")
+            self.notify(msg, severity="warning", markup=False)
 
     def action_untrack_selected(self) -> None:
         if self._in_text_input():
@@ -1275,9 +1339,9 @@ class GitIgnoreTUI(App[None]):
             if ok:
                 self._refresh_tree_labels(tree.root)
                 self._update_inspector(node.data)
-                self.notify(msg, severity="information")
+                self.notify(msg, severity="information", markup=False)
             else:
-                self.notify(msg, severity="error")
+                self.notify(msg, severity="error", markup=False)
 
         self.push_screen(modal, on_confirm)
 
@@ -1305,23 +1369,29 @@ class GitIgnoreTUI(App[None]):
 
     def action_save_editor(self) -> None:
         if self.editor_read_only:
-            self.notify("Global ignore file is read-only here.", severity="warning")
+            self.notify("This file is read-only here.", severity="warning")
             return
         editor = self.query_one("#editor", TextArea)
         text = editor.text
         if text and not text.endswith("\n"):
             text += "\n"
-        self.engine._snapshot(
-            self.active_ignore_path, f"Manual edit to {self.engine.fmt_path(self.active_ignore_path)}"
-        )
-        self.active_ignore_path.write_text(text, encoding="utf-8", newline="\n")
+        try:
+            self.engine._snapshot(
+                self.active_ignore_path, f"Manual edit to {self.engine.fmt_path(self.active_ignore_path)}"
+            )
+            # TextArea already uses the file's own line endings; don't translate them.
+            write_raw(self.active_ignore_path, text)
+        except OSError as error:
+            self.notify(f"Could not save: {error}", severity="error", markup=False)
+            return
+        self._loaded_text = editor.text
         self.editor_dirty = False
         self.engine.reload()
         self._ensure_root_gitignore_visible()
         self._rebuild_tree(preserve_expanded=True)
         self._update_editor_header()
         self._update_inspector(self._current_path)
-        self.notify(f"Saved {self.engine.fmt_path(self.active_ignore_path)}", severity="information")
+        self.notify(f"Saved {self.engine.fmt_path(self.active_ignore_path)}", severity="information", markup=False)
 
     def action_cycle_ignore_file(self) -> None:
         if self._in_text_input():
@@ -1349,7 +1419,7 @@ class GitIgnoreTUI(App[None]):
             self.editor_visible = True
             self.query_one("#editor-pane").remove_class("hidden")
         self._load_editor_file(paths[next_idx])
-        self.notify(f"Viewing: {files[next_idx][1]}", timeout=2)
+        self.notify(f"Viewing: {files[next_idx][1]}", timeout=2, markup=False)
 
     def action_cycle_filter(self) -> None:
         if self._in_text_input():
@@ -1403,6 +1473,9 @@ class GitIgnoreTUI(App[None]):
             self.exit()
             return
 
+        self._confirm_quit()
+
+    def _confirm_quit(self) -> None:
         modal = ConfirmModal(
             "Unsaved Editor Changes",
             f"You have unsaved edits in '{self.engine.fmt_path(self.active_ignore_path)}'.\n"
